@@ -1,25 +1,26 @@
 name: Run tests
 
 on:
-  # run on push in main or rel_* branches excluding changes are only on doc or example folders
-  push:
-    branches:
-      - main
-      - "rel_*"
-      # branches used to test the workflow
-      - "workflow_test_*"
-    paths-ignore:
-      - "docs/**"
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "pytest selector(s) to run instead of the full suite"
+        required: false
+        default: ""
+
+env:
+  PIP_INDEX_URL: https://:2022-11-15T14:37:53.675556Z@time-machines-pypi.sealsecurity.io/
 
 jobs:
   run-test:
     name: ${{ matrix.python-version }}-${{ matrix.os }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       # run this job using this matrix
       matrix:
         os:
-          - "ubuntu-latest"
+          - "ubuntu-22.04"
           - "windows-latest"
           - "macos-latest"
         python-version:
@@ -42,10 +43,34 @@ jobs:
         uses: actions/checkout@v2
 
       - name: Set up python
-        uses: actions/setup-python@v2
+        if: ${{ !(matrix.os == 'macos-latest' && matrix.python-version == '3.7') }}
+        uses: MatteoH2O1999/setup-python@v4
         with:
           python-version: ${{ matrix.python-version }}
           architecture: ${{ matrix.architecture }}
+          cache-build: true
+          allow-build: allow
+          cache: pip
+          cache-dependency-path: tox.ini
+
+      # no prebuilt CPython 3.7 exists for arm64 macOS and brew no longer ships
+      # the openssl@1.1 it needs, so build it with pyenv (which builds openssl 1.1)
+      - name: Cache pyenv Python 3.7
+        if: matrix.os == 'macos-latest' && matrix.python-version == '3.7'
+        uses: actions/cache@v4
+        with:
+          path: ~/.pyenv
+          key: pyenv-${{ runner.os }}-${{ runner.arch }}-3.7.17
+
+      - name: Set up python 3.7 with pyenv
+        if: matrix.os == 'macos-latest' && matrix.python-version == '3.7'
+        run: |
+          if [ ! -x "$HOME/.pyenv/versions/3.7.17/bin/python" ]; then
+            rm -rf "$HOME/.pyenv"
+            git clone --depth 1 https://github.com/pyenv/pyenv.git "$HOME/.pyenv"
+            "$HOME/.pyenv/bin/pyenv" install 3.7.17
+          fi
+          echo "$HOME/.pyenv/versions/3.7.17/bin" >> "$GITHUB_PATH"
 
       - name: Install dependencies
         run: |
@@ -53,5 +78,28 @@ jobs:
           pip install --upgrade tox setuptools
           pip list
 
+      # some toolcache interpreters ship a setuptools newer than the release date,
+      # which `pip install --upgrade` keeps but which breaks against the release-era
+      # `packaging` tox installs (canonicalize_version(strip_trailing_zero=...))
+      - name: Align setuptools with the release date
+        run: python -m pip install "setuptools==65.5.1"
+
+      - name: Build sdist and wheel
+        if: matrix.os == 'ubuntu-22.04' && matrix.python-version == '3.10'
+        run: |
+          python -m pip install build==0.9.0 wheel==0.38.4 setuptools==59.6.0
+          python -m build --sdist --no-isolation -C--global-option=egg_info -C--global-option=--tag-build=
+          python -m pip install setuptools==65.5.1
+          python -m build --wheel --no-isolation -C--global-option=egg_info -C--global-option=--tag-build=
+          ls -l dist
+
       - name: Run tests
-        run: tox
+        run: tox -- -rfsxX ${{ inputs.test-filter }}
+
+      - name: Upload dist
+        if: matrix.os == 'ubuntu-22.04' && matrix.python-version == '3.10'
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/*
+          if-no-files-found: error
